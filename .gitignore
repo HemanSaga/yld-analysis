@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Virtual environments and secrets
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Raw research data - retain original files locally
+data/raw/*
+data/external/*
+!data/raw/.gitkeep
+!data/external/.gitkeep
+
+# Generated datasets and outputs
+data/processed/*
+outputs/*
+models/*
+
+# Preserve directory placeholders
+!data/processed/.gitkeep
+!outputs/.gitkeep
+!models/.gitkeep
+
+# Temporary files and logs
+*.log
+*.tmp
+.ipynb_checkpoints/
+
+# Large archives
+*.zip
+*.7z
