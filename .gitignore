@@ -42,3 +42,12 @@ models/*
 # Large archives
 *.zip
 *.7z
+
+# Rainfall analysis artifacts are kept beside the source files in its flat folder
+/rainfall analysis/*.csv
+/rainfall analysis/*.png
+/rainfall analysis/*.pkl
+/rainfall analysis/*.json
+dataset.csv
+dataset.csv
+sentinel-2 mappings/outputs/sulya/models/_plantation_state.joblib

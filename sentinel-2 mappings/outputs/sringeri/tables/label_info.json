@@ -1,0 +1,26 @@
+{
+  "r2": 0.08754204287247036,
+  "n": 2603,
+  "coef": {
+    "Dewpoint_Mean_C": -0.007328713659975606,
+    "Precip_Total_mm": -7.089875665329407e-05,
+    "Relative_Humidity_Pct": 0.0027356434433611168,
+    "Temp_Mean_C": -0.007419778548551638
+  },
+  "mu": -0.011825407860500016,
+  "sd": 0.0261863935773483,
+  "thresholds": {
+    "z_stressed": -0.5,
+    "z_suspected": -1.5,
+    "ndmi_drought_drop": -0.05,
+    "canopy_ndvi_min": 0.45
+  },
+  "class_counts": {
+    "Healthy": 64,
+    "Stressed": 29,
+    "Non-canopy": 5,
+    "Suspected YLD": 2
+  },
+  "note": "Suspected YLD = proxy label from adjusted NDRE decline, not field-verified",
+  "label_source": "proxy (weather-adjusted NDRE decline)"
+}

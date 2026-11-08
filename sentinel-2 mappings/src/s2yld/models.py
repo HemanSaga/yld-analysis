@@ -1,0 +1,247 @@
+"""Random Forest, SVM/SVR and AdaBoost: risk classification and next-month NDRE regression.
+
+Classification: per canopy point, binary Healthy (0) vs At-risk (1 = Stressed or Suspected YLD,
+proxy labels). Features use 2023-2024 only. Repeated spatial GroupKFold (KMeans clusters on
+coordinates) estimates performance; hyperparameters are tuned in an inner GroupKFold.
+The pipeline includes median imputation, an unsupervised correlation filter (|r| > 0.90) and
+RF-importance selection of the top 8 features, all fitted inside each training fold.
+
+Regression: point-months, target = NDRE at the next observation (<= 2 months ahead).
+Chronological split: train 2023-2024 origins, test 2025 origins. Inner GroupKFold by point.
+"""
+from __future__ import annotations
+
+import hashlib
+import platform
+from typing import Any
+
+import joblib
+import numpy as np
+import pandas as pd
+import sklearn
+from sklearn.base import BaseEstimator, TransformerMixin, clone
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.cluster import KMeans
+from sklearn.ensemble import (AdaBoostClassifier, AdaBoostRegressor, RandomForestClassifier,
+                              RandomForestRegressor)
+from sklearn.feature_selection import SelectFromModel
+from sklearn.impute import SimpleImputer
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import (accuracy_score, average_precision_score, cohen_kappa_score, confusion_matrix,
+                             f1_score, mean_absolute_error, mean_squared_error, precision_score, r2_score,
+                             recall_score, roc_auc_score)
+from sklearn.model_selection import GridSearchCV, GroupKFold
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC, SVR
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+from sklearn.utils.class_weight import compute_sample_weight
+
+from . import config as C
+from .features import REGRESSION_FEATURES
+
+CLASS_NAMES = ["Healthy", "At-risk"]
+
+
+class CorrelationFilter(BaseEstimator, TransformerMixin):
+    """Drop the later of any feature pair with |Pearson r| above ``threshold`` (unsupervised)."""
+
+    def __init__(self, threshold: float = C.CORR_THRESHOLD):
+        self.threshold = threshold
+
+    def fit(self, X, y=None):
+        X = np.asarray(X, dtype=float)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            r = np.abs(np.corrcoef(X, rowvar=False))
+        r = np.nan_to_num(r)
+        keep = []
+        for j in range(X.shape[1]):
+            if np.nanstd(X[:, j]) == 0:
+                continue
+            if all(r[j, k] <= self.threshold for k in keep):
+                keep.append(j)
+        self.keep_ = np.array(keep, dtype=int)
+        self.n_features_in_ = X.shape[1]
+        return self
+
+    def transform(self, X):
+        return np.asarray(X, dtype=float)[:, self.keep_]
+
+    def get_support(self):
+        mask = np.zeros(self.n_features_in_, bool)
+        mask[self.keep_] = True
+        return mask
+
+
+def _selector(k: int = 8):
+    return SelectFromModel(RandomForestClassifier(n_estimators=100, random_state=C.SEED, class_weight="balanced",
+                                                  n_jobs=1),
+                           max_features=k, threshold=-np.inf)
+
+
+def classifier_pipelines() -> dict[str, tuple[Pipeline, dict]]:
+    def pipe(est, scale=False):
+        steps = [("impute", SimpleImputer(strategy="median")), ("corr", CorrelationFilter()),
+                 ("select", _selector())]
+        if scale:
+            steps.append(("scale", StandardScaler()))
+        steps.append(("model", est))
+        return Pipeline(steps)
+
+    return {
+        "RandomForest": (pipe(RandomForestClassifier(n_estimators=200, class_weight="balanced",
+                                                     random_state=C.SEED, n_jobs=1)),
+                         {"model__max_depth": [3, 6, None], "model__min_samples_leaf": [1, 3]}),
+        # SVC(probability=True) is deprecated in scikit-learn 1.9 -> explicit Platt calibration.
+        "SVM": (pipe(CalibratedClassifierCV(SVC(kernel="rbf", class_weight="balanced", random_state=C.SEED),
+                                            ensemble=False), scale=True),
+                {"model__estimator__C": [0.3, 1, 3, 10], "model__estimator__gamma": ["scale", 0.05]}),
+        "AdaBoost": (pipe(AdaBoostClassifier(estimator=DecisionTreeClassifier(max_depth=2, random_state=C.SEED),
+                                             random_state=C.SEED)),
+                     {"model__n_estimators": [50, 150], "model__learning_rate": [0.1, 0.5]}),
+    }
+
+
+def regressor_pipelines() -> dict[str, tuple[Pipeline, dict]]:
+    imp = ("impute", SimpleImputer(strategy="median"))
+    return {
+        "RandomForest": (Pipeline([imp, ("model", RandomForestRegressor(n_estimators=200, random_state=C.SEED,
+                                                                         n_jobs=1))]),
+                         {"model__max_depth": [8, None], "model__min_samples_leaf": [2, 5]}),
+        "SVR": (Pipeline([imp, ("scale", StandardScaler()), ("model", SVR(kernel="rbf"))]),
+                {"model__C": [0.3, 1, 3], "model__epsilon": [0.005, 0.01], "model__gamma": ["scale"]}),
+        "AdaBoost": (Pipeline([imp, ("model", AdaBoostRegressor(estimator=DecisionTreeRegressor(max_depth=4),
+                                                                random_state=C.SEED))]),
+                     {"model__n_estimators": [100, 300], "model__learning_rate": [0.05, 0.3]}),
+    }
+
+
+def spatial_groups(lonlat: np.ndarray, k: int = C.N_SPATIAL_GROUPS, seed: int = C.SEED) -> np.ndarray:
+    return KMeans(n_clusters=k, n_init=10, random_state=seed).fit_predict(lonlat)
+
+
+def _fit_params(name: str, y) -> dict:
+    # SVC/RF use class_weight; AdaBoost gets balanced sample weights.
+    return {"model__sample_weight": compute_sample_weight("balanced", y)} if name == "AdaBoost" else {}
+
+
+def classification_metrics(y, pred, prob) -> dict[str, float]:
+    out = {"OA": accuracy_score(y, pred), "Kappa": cohen_kappa_score(y, pred),
+           "F1_macro": f1_score(y, pred, average="macro"),
+           "Precision_atrisk": precision_score(y, pred, zero_division=0),
+           "Recall_atrisk": recall_score(y, pred, zero_division=0)}
+    if len(np.unique(y)) == 2:
+        out["ROC_AUC"] = roc_auc_score(y, prob)
+        out["PR_AUC"] = average_precision_score(y, prob)
+    return {k: float(v) for k, v in out.items()}
+
+
+def run_classification(X: pd.DataFrame, labels: pd.DataFrame, repeats: int = C.CV_REPEATS) -> dict[str, Any]:
+    lab = labels.set_index("point_id")
+    lab = lab[lab["class"] != "Non-canopy"]
+    data = X.join(lab[["lon", "lat", "class"]], how="inner")
+    y = data["class"].isin(["Stressed", "Suspected YLD"]).astype(int).values
+    feats = [c for c in X.columns]
+    Xv = data[feats]
+    coords = data[["lon", "lat"]].values
+
+    oof_rows, fold_rows, cms = [], [], {}
+    for name, (pipe, grid) in classifier_pipelines().items():
+        cm_total = np.zeros((2, 2), int)
+        for rep in range(repeats):
+            groups = spatial_groups(coords, seed=C.SEED + rep)
+            outer = GroupKFold(n_splits=C.N_SPATIAL_GROUPS)
+            prob = np.full(len(y), np.nan)
+            pred = np.full(len(y), -1)
+            for fold, (tr, te) in enumerate(outer.split(Xv, y, groups)):
+                inner = GroupKFold(n_splits=3)
+                gs = GridSearchCV(clone(pipe), grid, scoring="f1_macro", cv=inner, n_jobs=-1, error_score=np.nan)
+                gs.fit(Xv.iloc[tr], y[tr], groups=groups[tr], **_fit_params(name, y[tr]))
+                prob[te] = gs.predict_proba(Xv.iloc[te])[:, 1]
+                pred[te] = gs.predict(Xv.iloc[te])
+                fm = (classification_metrics(y[te], pred[te], prob[te]) if len(np.unique(y[te])) > 1
+                      else {"OA": float(accuracy_score(y[te], pred[te]))})
+                fold_rows.append({"model": name, "repeat": rep, "fold": fold, "n_test": len(te),
+                                  "best_params": str(gs.best_params_), **fm})
+            cm_total += confusion_matrix(y, pred, labels=[0, 1])
+            for pid, yt, yp, pp in zip(data.index, y, pred, prob):
+                oof_rows.append({"model": name, "repeat": rep, "point_id": pid, "y_true": yt, "y_pred": yp,
+                                 "prob_atrisk": pp})
+        cms[name] = cm_total
+    oof = pd.DataFrame(oof_rows)
+    summary = []
+    for name, g in oof.groupby("model"):
+        per_rep = pd.DataFrame([classification_metrics(r.y_true, r.y_pred, r.prob_atrisk)
+                                for _, r in g.groupby("repeat")])
+        row = {"model": name, "n_points": int(len(y)), "n_atrisk": int(y.sum())}
+        for c in per_rep.columns:
+            row[f"{c}_mean"] = per_rep[c].mean()
+            row[f"{c}_std"] = per_rep[c].std(ddof=1)
+        row["meets_OA_target"] = bool(row["OA_mean"] >= C.TARGET_OA)
+        row["meets_Kappa_target"] = bool(row["Kappa_mean"] >= C.TARGET_KAPPA)
+        summary.append(row)
+    summary = pd.DataFrame(summary)
+
+    # Final models on all labelled points (tuned with spatial GroupKFold) for mapping/deployment.
+    final, importances = {}, {}
+    groups = spatial_groups(coords)
+    for name, (pipe, grid) in classifier_pipelines().items():
+        gs = GridSearchCV(clone(pipe), grid, scoring="f1_macro", cv=GroupKFold(n_splits=C.N_SPATIAL_GROUPS),
+                          n_jobs=-1)
+        gs.fit(Xv, y, groups=groups, **_fit_params(name, y))
+        final[name] = gs.best_estimator_
+        pi = permutation_importance(gs.best_estimator_, Xv, y, n_repeats=10, random_state=C.SEED, n_jobs=-1,
+                                    scoring="f1_macro")
+        importances[name] = pd.Series(pi.importances_mean, index=feats)
+    rf = final["RandomForest"]
+    kept = np.array(feats)[rf.named_steps["corr"].get_support()]
+    sel = kept[rf.named_steps["select"].get_support()]
+    rf_imp = pd.Series(rf.named_steps["model"].feature_importances_, index=sel).sort_values(ascending=False)
+    return {"summary": summary, "folds": pd.DataFrame(fold_rows), "oof": oof, "confusion": cms,
+            "final": final, "features": feats, "corr_kept": list(kept), "rf_selected": rf_imp,
+            "permutation": pd.DataFrame(importances), "y": pd.Series(y, index=data.index), "X": Xv}
+
+
+def regression_metrics(y, pred) -> dict[str, float]:
+    return {"MAE": float(mean_absolute_error(y, pred)), "RMSE": float(np.sqrt(mean_squared_error(y, pred))),
+            "R2": float(r2_score(y, pred)) if len(y) > 1 else float("nan")}
+
+
+def run_regression(frame: pd.DataFrame, test_year: int = C.FINAL_YEAR) -> dict[str, Any]:
+    feats = REGRESSION_FEATURES
+    train = frame[frame.year < test_year]
+    test = frame[frame.year >= test_year]
+    rows, preds, models = [], [], {}
+    pred_frame = test[["point_id", "date", "target_date", "target_NDRE", "NDRE"]].copy()
+    for name, (pipe, grid) in regressor_pipelines().items():
+        gs = GridSearchCV(clone(pipe), grid, scoring="neg_mean_absolute_error", cv=GroupKFold(n_splits=5), n_jobs=-1)
+        gs.fit(train[feats], train["target_NDRE"], groups=train["point_id"])
+        p = gs.predict(test[feats])
+        pred_frame[name] = p
+        models[name] = gs.best_estimator_
+        rows.append({"model": name, "split": "holdout_2025", "n_train": len(train), "n_test": len(test),
+                     "best_params": str(gs.best_params_), "inner_cv_MAE": float(-gs.best_score_),
+                     **regression_metrics(test["target_NDRE"], p)})
+    pred_frame["Persistence"] = test["NDRE"].values
+    rows.append({"model": "Persistence", "split": "holdout_2025", "n_train": 0, "n_test": len(test),
+                 **regression_metrics(test["target_NDRE"], test["NDRE"])})
+    rf = models["RandomForest"].named_steps["model"]
+    imp = pd.Series(rf.feature_importances_, index=feats).sort_values(ascending=False)
+    return {"metrics": pd.DataFrame(rows), "predictions": pred_frame, "final": models, "rf_importance": imp,
+            "features": feats}
+
+
+def save_bundle(model, path, features, kind: str, extra: dict | None = None, data: pd.DataFrame | None = None):
+    fp = hashlib.sha256(pd.util.hash_pandas_object(data, index=True).values.tobytes()).hexdigest() \
+        if data is not None else None
+    joblib.dump({"model": model, "features": list(features), "kind": kind, "data_sha256": fp,
+                 "versions": {"python": platform.python_version(), "sklearn": sklearn.__version__,
+                              "numpy": np.__version__, "pandas": pd.__version__},
+                 "seed": C.SEED, **(extra or {})}, path)
+
+
+def predict(bundle_path, rows: pd.DataFrame) -> np.ndarray:
+    b = joblib.load(bundle_path)
+    X = rows[b["features"]]
+    m = b["model"]
+    return m.predict_proba(X)[:, 1] if hasattr(m, "predict_proba") and b["kind"] == "classifier" else m.predict(X)
